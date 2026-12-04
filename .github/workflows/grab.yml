@@ -7,14 +7,19 @@ on:
         description: "Start URL (e.g. https://example.com)"
         required: true
       domains:
-        description: "Comma-separated domains to download (include redirect targets), e.g. example.com,www.example.com,cdn.example.com"
-        required: true
+        description: "Optional extra domains to FULLY crawl, comma-separated (e.g. a second site it redirects to). The start URL's domain and its redirect target are added automatically."
+        required: false
+        default: ""
+      external:
+        description: "Also download everything the site links to or loads from OTHER domains (images, CDNs, linked pages), one level deep"
+        type: boolean
+        default: true
       max_mb:
         description: "Stop when the saved site reaches this size in MB (GitHub repos should stay under ~1000)"
         required: false
         default: "900"
       reject:
-        description: "Optional: file types to skip (leave empty to download everything, images included)"
+        description: "Optional: file types to skip (leave empty to download everything)"
         required: false
         default: ""
 
@@ -38,6 +43,23 @@ jobs:
           git config user.name  "website-grabber[bot]"
           git config user.email "website-grabber@users.noreply.github.com"
 
+      - name: Work out the site's own domains (including redirect target)
+        run: |
+          START_HOST=$(echo "$SITE" | cut -d/ -f3 | cut -d: -f1)
+          FINAL_URL=$(curl -sL -o /dev/null -w '%{url_effective}' --max-time 60 "$SITE" || echo "$SITE")
+          FINAL_HOST=$(echo "$FINAL_URL" | cut -d/ -f3 | cut -d: -f1)
+          ALL="$START_HOST,$FINAL_HOST"
+          [ -n "$DOMAINS" ] && ALL="$ALL,$DOMAINS"
+          # also cover the www / non-www twin of each host
+          EXTRA=""
+          for h in $(echo "$ALL" | tr ',' ' '); do
+            case "$h" in www.*) EXTRA="$EXTRA,${h#www.}";; *) EXTRA="$EXTRA,www.$h";; esac
+          done
+          ALL=$(echo "$ALL$EXTRA" | tr ',' '\n' | grep -v '^$' | sort -u | paste -sd, -)
+          echo "Crawling domains: $ALL"
+          echo "ALL_DOMAINS=$ALL" >> "$GITHUB_ENV"
+          echo "FINAL_URL=$FINAL_URL" >> "$GITHUB_ENV"
+
       - name: Auto-save loop (commit + push every 60s)
         run: |
           cat > /tmp/saver.sh <<'SCRIPT'
@@ -45,9 +67,9 @@ jobs:
           while true; do
             sleep 60
             if [ -d site ] && [ "$(du -sm site | cut -f1)" -ge "$MAX_MB" ]; then
-              echo "Size limit reached, stopping crawl"; pkill wget
+              echo "Size limit reached, stopping downloads"; pkill wget
             fi
-            # GitHub rejects files over 100 MB and one such file blocks every push, so move them out
+            # GitHub rejects files over 100 MB and one such file blocks every push, so remove them
             if [ -d site ]; then
               find site -type f -size +95M -print >> LARGE_FILES_SKIPPED.txt -delete
             fi
@@ -62,20 +84,37 @@ jobs:
           nohup /tmp/saver.sh > /tmp/saver.log 2>&1 &
           echo $! > /tmp/saver.pid
 
-      - name: Crawl the site
+      - name: Phase 1 - crawl the whole site
         run: |
-          # stop slightly before the job timeout so the final save still runs
-          timeout 340m wget --mirror --page-requisites --convert-links --adjust-extension \
-            --span-hosts --domains="$DOMAINS" --no-parent \
+          timeout 240m wget --mirror --page-requisites --convert-links --adjust-extension \
+            --span-hosts --domains="$ALL_DOMAINS" \
             ${REJECT:+--reject="$REJECT"} \
             --wait=0.3 --random-wait --tries=3 --timeout=30 \
             --no-verbose -e robots=off \
             -P site "$SITE" || true
 
+      - name: Phase 2 - download everything from other domains the site uses
+        if: ${{ inputs.external }}
+        run: |
+          HOSTS_RE=$(echo "$ALL_DOMAINS" | sed 's/\./\\./g; s/,/|/g')
+          grep -rhoE "https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+" site \
+              --include='*.html' --include='*.htm' --include='*.css' --include='*.js' --include='*.xml' --include='*.json' 2>/dev/null \
+            | sed -E "s/[\"'),;.]+\$//" | sort -u \
+            | grep -vE "^https?://([^/]*\.)?($HOSTS_RE)(/|:|\$)" > external_urls.txt || true
+          cut -d/ -f3 external_urls.txt | cut -d: -f1 | sort -u > EXTERNAL_DOMAINS.txt
+          echo "Found $(wc -l < external_urls.txt) external URLs on $(wc -l < EXTERNAL_DOMAINS.txt) domains"
+          [ -s external_urls.txt ] && timeout 90m wget --page-requisites --force-directories --no-clobber \
+            --input-file=external_urls.txt \
+            ${REJECT:+--reject="$REJECT"} \
+            --wait=0.2 --random-wait --tries=2 --timeout=20 \
+            --no-verbose -e robots=off \
+            -P site || true
+
       - name: Final save
         if: always()
         run: |
           kill "$(cat /tmp/saver.pid)" 2>/dev/null || true
+          find site -type f -size +95M -print >> LARGE_FILES_SKIPPED.txt -delete 2>/dev/null || true
           git add -A
           git diff --cached --quiet || git commit -q -m "final save"
           git push -q || (git pull -q --rebase && git push -q)
