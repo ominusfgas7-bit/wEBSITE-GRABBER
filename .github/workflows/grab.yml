@@ -88,7 +88,9 @@ jobs:
         run: |
           timeout 240m wget --mirror --page-requisites --convert-links --adjust-extension \
             --span-hosts --domains="$ALL_DOMAINS" \
-            ${REJECT:+--reject="$REJECT"} \
+            --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
+            --header="Accept-Encoding: identity" --header="Accept-Language: en-US,en;q=0.9" \
+                        ${REJECT:+--reject="$REJECT"} \
             --wait=0.3 --random-wait --tries=3 --timeout=30 \
             --no-verbose -e robots=off \
             -P site "$SITE" || true
@@ -105,7 +107,9 @@ jobs:
           echo "Found $(wc -l < external_urls.txt) external URLs on $(wc -l < EXTERNAL_DOMAINS.txt) domains"
           [ -s external_urls.txt ] && timeout 90m wget --page-requisites --force-directories --no-clobber \
             --input-file=external_urls.txt \
-            ${REJECT:+--reject="$REJECT"} \
+            --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
+            --header="Accept-Encoding: identity" --header="Accept-Language: en-US,en;q=0.9" \
+                        ${REJECT:+--reject="$REJECT"} \
             --wait=0.2 --random-wait --tries=2 --timeout=20 \
             --no-verbose -e robots=off \
             -P site || true
