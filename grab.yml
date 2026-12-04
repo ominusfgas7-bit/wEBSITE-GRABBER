@@ -1,0 +1,82 @@
+name: Website Grabber
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: "Start URL (e.g. https://example.com)"
+        required: true
+      domains:
+        description: "Comma-separated domains to download (include redirect targets), e.g. example.com,www.example.com,cdn.example.com"
+        required: true
+      max_mb:
+        description: "Stop when the saved site reaches this size in MB (GitHub repos should stay under ~1000)"
+        required: false
+        default: "900"
+      reject:
+        description: "Optional: file types to skip (leave empty to download everything, images included)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      SITE: ${{ inputs.site }}
+      DOMAINS: ${{ inputs.domains }}
+      MAX_MB: ${{ inputs.max_mb }}
+      REJECT: ${{ inputs.reject }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure git
+        run: |
+          git config user.name  "website-grabber[bot]"
+          git config user.email "website-grabber@users.noreply.github.com"
+
+      - name: Auto-save loop (commit + push every 60s)
+        run: |
+          cat > /tmp/saver.sh <<'SCRIPT'
+          #!/bin/bash
+          while true; do
+            sleep 60
+            if [ -d site ] && [ "$(du -sm site | cut -f1)" -ge "$MAX_MB" ]; then
+              echo "Size limit reached, stopping crawl"; pkill wget
+            fi
+            # GitHub rejects files over 100 MB and one such file blocks every push, so move them out
+            if [ -d site ]; then
+              find site -type f -size +95M -print >> LARGE_FILES_SKIPPED.txt -delete
+            fi
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -q -m "auto-save $(date -u +%H:%M:%S)"
+              git push -q || (git pull -q --rebase && git push -q) || true
+            fi
+          done
+          SCRIPT
+          chmod +x /tmp/saver.sh
+          nohup /tmp/saver.sh > /tmp/saver.log 2>&1 &
+          echo $! > /tmp/saver.pid
+
+      - name: Crawl the site
+        run: |
+          # stop slightly before the job timeout so the final save still runs
+          timeout 340m wget --mirror --page-requisites --convert-links --adjust-extension \
+            --span-hosts --domains="$DOMAINS" --no-parent \
+            ${REJECT:+--reject="$REJECT"} \
+            --wait=0.3 --random-wait --tries=3 --timeout=30 \
+            --no-verbose -e robots=off \
+            -P site "$SITE" || true
+
+      - name: Final save
+        if: always()
+        run: |
+          kill "$(cat /tmp/saver.pid)" 2>/dev/null || true
+          git add -A
+          git diff --cached --quiet || git commit -q -m "final save"
+          git push -q || (git pull -q --rebase && git push -q)
+          echo "Saved: $(du -sh site | cut -f1)"
