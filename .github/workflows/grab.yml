@@ -89,7 +89,7 @@ jobs:
           timeout 240m wget --mirror --page-requisites --convert-links --adjust-extension \
             --span-hosts --domains="$ALL_DOMAINS" \
             --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
-            --header="Accept-Encoding: identity" --header="Accept-Language: en-US,en;q=0.9" \
+            --compression=auto --header="Accept-Language: en-US,en;q=0.9" \
                         ${REJECT:+--reject="$REJECT"} \
             --wait=0.3 --random-wait --tries=3 --timeout=30 \
             --no-verbose -e robots=off \
@@ -108,7 +108,7 @@ jobs:
           [ -s external_urls.txt ] && timeout 90m wget --page-requisites --force-directories --no-clobber \
             --input-file=external_urls.txt \
             --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
-            --header="Accept-Encoding: identity" --header="Accept-Language: en-US,en;q=0.9" \
+            --compression=auto --header="Accept-Language: en-US,en;q=0.9" \
                         ${REJECT:+--reject="$REJECT"} \
             --wait=0.2 --random-wait --tries=2 --timeout=20 \
             --no-verbose -e robots=off \
