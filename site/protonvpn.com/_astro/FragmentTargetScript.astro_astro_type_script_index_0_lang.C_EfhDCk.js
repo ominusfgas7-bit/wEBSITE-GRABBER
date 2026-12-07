@@ -1,0 +1,1 @@
+import{n as e}from"./scrollToFragmentTarget.CyHPkwBZ.js";if(typeof window<`u`&&!window.__proton_fragmentTargetInitialized){window.__proton_fragmentTargetInitialized=!0;let t=()=>e({hasBrowserGivenUp:!0});e(),window.addEventListener(`hashchange`,t),document.addEventListener(`astro:page-load`,t)}
