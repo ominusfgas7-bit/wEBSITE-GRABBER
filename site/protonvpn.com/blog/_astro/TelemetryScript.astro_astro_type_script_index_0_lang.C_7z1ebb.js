@@ -1,1 +1,0 @@
-import{n as e}from"./logger.DHElAd2W.js";import{a as t}from"./slim-api.DjNqVSXl.js";import{t as n}from"./singleton.ZfUxezJf.js";n({endpoint:(e=>{switch(e){case`protonvpn-com`:return`https://telemetry.protonvpn.com/payload`;default:return`https://telemetry.proton.me/payload`}})(e.website.domain),appVersion:t,events:{pageView:!0,click:!0,performance:!0,exit:!0},debug:!1});
