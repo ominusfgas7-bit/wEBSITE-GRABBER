@@ -7,19 +7,27 @@ on:
         description: "Start URL (e.g. https://example.com)"
         required: true
       domains:
-        description: "Optional extra domains to FULLY crawl, comma-separated (e.g. a second site it redirects to). The start URL's domain and its redirect target are added automatically."
+        description: "Optional extra domains to FULLY crawl, comma-separated. The start URL's domain, its redirect target and www/non-www twins are added automatically."
         required: false
         default: ""
       external:
-        description: "Also download everything the site links to or loads from OTHER domains (images, CDNs, linked pages), one level deep"
+        description: "Also download images/files (and linked pages) from OTHER domains the site uses, one level deep"
         type: boolean
         default: true
       max_mb:
-        description: "Stop when the saved site reaches this size in MB (GitHub repos should stay under ~1000)"
+        description: "When the saved data reaches this many MB (size of .git), stop, publish a Release, and wipe the repo copy"
         required: false
         default: "900"
+      keep_in_repo:
+        description: "At the very end, keep the final data in the repo (branch 'data') as well as in the Release"
+        type: boolean
+        default: false
+      reject_regex:
+        description: "Optional: skip any URL matching this regex, e.g. account\\.protonvpn\\.com|/(de|fr|es|ja)/"
+        required: false
+        default: ""
       reject:
-        description: "Optional: file types to skip (leave empty to download everything)"
+        description: "Optional: file extensions to skip (leave empty to download everything)"
         required: false
         default: ""
 
@@ -34,23 +42,110 @@ jobs:
       SITE: ${{ inputs.site }}
       DOMAINS: ${{ inputs.domains }}
       MAX_MB: ${{ inputs.max_mb }}
+      KEEP_IN_REPO: ${{ inputs.keep_in_repo }}
       REJECT: ${{ inputs.reject }}
+      REJECT_REGEX: ${{ inputs.reject_regex }}
+      GH_TOKEN: ${{ github.token }}
+      UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure git
+      - name: Set up helpers, work out domains, start fresh
         run: |
           git config user.name  "website-grabber[bot]"
           git config user.email "website-grabber@users.noreply.github.com"
+          command -v zip >/dev/null || sudo apt-get install -y zip >/dev/null
+          mkdir -p /tmp/work
+          echo $(( $(date +%s) + 300*60 )) > /tmp/work/deadline
 
-      - name: Work out the site's own domains (including redirect target)
-        run: |
+          cat > /tmp/lib.sh <<'LIB'
+          W=/tmp/work
+          GEN="site LARGE_FILES_SKIPPED.txt EXTERNAL_DOMAINS.txt external_assets.txt external_pages.txt external_urls.txt"
+
+          # size of what GitHub would store
+          over_limit() { [ "$(du -sm "$GITHUB_WORKSPACE/.git" | cut -f1)" -ge "$MAX_MB" ]; }
+
+          # commit + push everything downloaded so far to the 'data' branch
+          commit_push() {
+            ( flock 9
+              cd "$GITHUB_WORKSPACE" || exit 0
+              # files over 95 MB can't go to git; park them, they are added to the Release instead
+              if [ -d site ]; then
+                find site -type f -size +95M | while read -r f; do
+                  mkdir -p "/tmp/big/$(dirname "$f")"; mv "$f" "/tmp/big/$f"
+                done
+              fi
+              git add -A -- site 2>/dev/null
+              if ! git diff --cached --quiet; then
+                git commit -q -m "auto-save $(date -u +%H:%M:%S)"
+                git push -q -f origin data || true
+              fi
+            ) 9>/tmp/git.lock
+          }
+
+          # pack everything into a GitHub Release, then wipe it from the repo
+          checkpoint() {
+            ( flock 9
+              cd "$GITHUB_WORKSPACE" || exit 0
+              if [ -d /tmp/big/site ]; then cp -a /tmp/big/site/. site/; rm -rf /tmp/big; fi
+              if [ -z "$(find site -type f 2>/dev/null | head -1)" ]; then echo "Nothing to release"; exit 0; fi
+              PART=$(( $(cat $W/part 2>/dev/null || echo 0) + 1 )); echo $PART > $W/part
+              TAG="grab-$(date -u +%Y%m%d-%H%M%S)-part$PART"
+              NFILES=$(find site -type f | wc -l)
+              rm -rf /tmp/out; mkdir -p /tmp/out
+              echo "Packing $NFILES files..."
+              zip -qr -s 1900m "/tmp/out/site-part$PART.zip" site
+              cp -f $W/EXTERNAL_DOMAINS.txt /tmp/out/ 2>/dev/null
+              {
+                echo "Website grab of $SITE - part $PART ($NFILES files)."
+                echo
+                echo "Download every file of this release into one folder."
+                echo "If you see site-part$PART.z01, .z02 ... : run  zip -s 0 site-part$PART.zip --out full.zip  then unzip full.zip"
+                echo "Otherwise just unzip site-part$PART.zip."
+              } > $W/notes.md
+              if gh release create "$TAG" /tmp/out/* --title "$SITE - part $PART" --notes-file $W/notes.md; then
+                echo "Release $TAG created"
+                rm -rf site /tmp/out /tmp/big
+                if [ "$1" = "final" ] && [ "$KEEP_IN_REPO" = "true" ]; then
+                  echo "Keeping data in the repo as requested"
+                else
+                  git push -q origin --delete data 2>/dev/null
+                  git symbolic-ref HEAD refs/heads/data-reset
+                  git branch -D data -q 2>/dev/null
+                  git symbolic-ref HEAD refs/heads/data
+                  git read-tree --empty
+                  git reflog expire --expire=now --all
+                  git gc --prune=now -q
+                fi
+              else
+                echo "RELEASE FAILED - keeping the data in the repo, nothing deleted"
+              fi
+            ) 9>/tmp/git.lock
+          }
+
+          # download a list of URLs in batches; release + wipe whenever the limit is reached
+          run_batches() {  # $1 = list file, $2 = name, $3 = extra wget flags
+            rm -f $W/$2_*; split -l 300 -d "$1" "$W/$2_"
+            for b in $W/$2_*; do
+              [ -f "$b" ] || continue
+              if [ "$(date +%s)" -ge "$(cat $W/deadline)" ]; then echo "Time budget used up"; break; fi
+              wget --force-directories --no-clobber $3 --input-file="$b" \
+                --user-agent="$UA" --compression=auto \
+                ${REJECT:+--reject="$REJECT"} \
+                --wait=0.1 --random-wait --tries=2 --timeout=20 \
+                --no-verbose -e robots=off -P site || true
+              commit_push
+              if over_limit; then echo "Size limit reached"; checkpoint; fi
+            done
+          }
+          LIB
+
+          # ---- work out the site's own domains (incl. redirect target) ----
           START_HOST=$(echo "$SITE" | cut -d/ -f3 | cut -d: -f1)
-          FINAL_URL=$(curl -sL -o /dev/null -w '%{url_effective}' --max-time 60 "$SITE" || echo "$SITE")
+          FINAL_URL=$(curl -sL -o /dev/null -w '%{url_effective}' --max-time 60 -A "$UA" "$SITE" || echo "$SITE")
           FINAL_HOST=$(echo "$FINAL_URL" | cut -d/ -f3 | cut -d: -f1)
           ALL="$START_HOST,$FINAL_HOST"
           [ -n "$DOMAINS" ] && ALL="$ALL,$DOMAINS"
-          # also cover the www / non-www twin of each host
           EXTRA=""
           for h in $(echo "$ALL" | tr ',' ' '); do
             case "$h" in www.*) EXTRA="$EXTRA,${h#www.}";; *) EXTRA="$EXTRA,www.$h";; esac
@@ -58,25 +153,31 @@ jobs:
           ALL=$(echo "$ALL$EXTRA" | tr ',' '\n' | grep -v '^$' | sort -u | paste -sd, -)
           echo "Crawling domains: $ALL"
           echo "ALL_DOMAINS=$ALL" >> "$GITHUB_ENV"
-          echo "FINAL_URL=$FINAL_URL" >> "$GITHUB_ENV"
 
-      - name: Auto-save loop (commit + push every 60s)
+          # ---- start fresh: delete all old site data from the repo ----
+          source /tmp/lib.sh
+          git push -q origin --delete data 2>/dev/null || true
+          git rm -rq --ignore-unmatch $GEN
+          rm -rf $GEN
+          if ! git diff --cached --quiet; then
+            git commit -q -m "Start fresh: remove old site data"
+            git push -q origin HEAD:"$GITHUB_REF_NAME"
+          fi
+          # from now on, downloaded data is committed to the separate 'data' branch only
+          git symbolic-ref HEAD refs/heads/data
+          git read-tree --empty
+
+      - name: Auto-save loop (every 60s)
         run: |
           cat > /tmp/saver.sh <<'SCRIPT'
           #!/bin/bash
+          source /tmp/lib.sh
           while true; do
             sleep 60
-            if [ -d site ] && [ "$(du -sm site | cut -f1)" -ge "$MAX_MB" ]; then
-              echo "Size limit reached, stopping downloads"; pkill wget
-            fi
-            # GitHub rejects files over 100 MB and one such file blocks every push, so remove them
-            if [ -d site ]; then
-              find site -type f -size +95M -print >> LARGE_FILES_SKIPPED.txt -delete
-            fi
-            git add -A
-            if ! git diff --cached --quiet; then
-              git commit -q -m "auto-save $(date -u +%H:%M:%S)"
-              git push -q || (git pull -q --rebase && git push -q) || true
+            commit_push
+            # during the page crawl (phase 1) stop wget when the limit is hit
+            if [ -f /tmp/work/p1 ] && over_limit; then
+              echo "Size limit reached during crawl"; touch /tmp/work/limit_hit; pkill wget
             fi
           done
           SCRIPT
@@ -86,40 +187,51 @@ jobs:
 
       - name: Phase 1 - crawl the whole site
         run: |
-          timeout 240m wget --mirror --page-requisites --convert-links --adjust-extension \
+          touch /tmp/work/p1
+          timeout 150m wget --mirror --page-requisites --convert-links --adjust-extension \
             --span-hosts --domains="$ALL_DOMAINS" \
-            --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
-            --compression=auto --header="Accept-Language: en-US,en;q=0.9" \
-                        ${REJECT:+--reject="$REJECT"} \
+            --user-agent="$UA" --compression=auto --header="Accept-Language: en-US,en;q=0.9" \
+            ${REJECT:+--reject="$REJECT"} \
+            ${REJECT_REGEX:+--reject-regex="$REJECT_REGEX"} \
             --wait=0.3 --random-wait --tries=3 --timeout=30 \
             --no-verbose -e robots=off \
             -P site "$SITE" || true
+          rm -f /tmp/work/p1
 
-      - name: Phase 2 - download everything from other domains the site uses
+      - name: Find what the site uses from other domains
         if: ${{ inputs.external }}
         run: |
           HOSTS_RE=$(echo "$ALL_DOMAINS" | sed 's/\./\\./g; s/,/|/g')
           grep -rhoE "https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+" site \
               --include='*.html' --include='*.htm' --include='*.css' --include='*.js' --include='*.xml' --include='*.json' 2>/dev/null \
             | sed -E "s/[\"'),;.]+\$//" | sort -u \
-            | grep -vE "^https?://([^/]*\.)?($HOSTS_RE)(/|:|\$)" > external_urls.txt || true
-          cut -d/ -f3 external_urls.txt | cut -d: -f1 | sort -u > EXTERNAL_DOMAINS.txt
-          echo "Found $(wc -l < external_urls.txt) external URLs on $(wc -l < EXTERNAL_DOMAINS.txt) domains"
-          [ -s external_urls.txt ] && timeout 90m wget --page-requisites --force-directories --no-clobber \
-            --input-file=external_urls.txt \
-            --user-agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36" \
-            --compression=auto --header="Accept-Language: en-US,en;q=0.9" \
-                        ${REJECT:+--reject="$REJECT"} \
-            --wait=0.2 --random-wait --tries=2 --timeout=20 \
-            --no-verbose -e robots=off \
-            -P site || true
+            | grep -vE "^https?://([^/]*\.)?($HOSTS_RE)(/|:|\$)" > /tmp/work/external_all.txt || true
+          [ -n "$REJECT_REGEX" ] && { grep -vE "$REJECT_REGEX" /tmp/work/external_all.txt > /tmp/work/e2.txt || true; mv /tmp/work/e2.txt /tmp/work/external_all.txt; }
+          EXT='\.(png|jpe?g|gif|webp|avif|svg|ico|bmp|tiff?|woff2?|ttf|otf|eot|css|js|pdf|json|webmanifest|mp3|mp4|webm)(\?[^ ]*)?$'
+          grep -iE "$EXT"  /tmp/work/external_all.txt > /tmp/work/external_assets.txt || true
+          grep -viE "$EXT" /tmp/work/external_all.txt > /tmp/work/external_pages.txt || true
+          cut -d/ -f3 /tmp/work/external_all.txt | cut -d: -f1 | sort -u > /tmp/work/EXTERNAL_DOMAINS.txt
+          echo "External: $(wc -l < /tmp/work/external_assets.txt) files, $(wc -l < /tmp/work/external_pages.txt) pages, $(wc -l < /tmp/work/EXTERNAL_DOMAINS.txt) domains"
+          # if phase 1 already filled the limit, release it now before downloading more
+          source /tmp/lib.sh
+          commit_push
+          if over_limit; then checkpoint; fi
 
-      - name: Final save
+      - name: Phase 2a - images, fonts and files hosted on other domains
+        if: ${{ inputs.external }}
+        run: |
+          source /tmp/lib.sh
+          run_batches /tmp/work/external_assets.txt assets ""
+
+      - name: Phase 2b - linked pages on other domains (with their images)
+        if: ${{ inputs.external }}
+        run: |
+          source /tmp/lib.sh
+          run_batches /tmp/work/external_pages.txt pages "--page-requisites"
+
+      - name: Final release
         if: always()
         run: |
+          source /tmp/lib.sh
           kill "$(cat /tmp/saver.pid)" 2>/dev/null || true
-          find site -type f -size +95M -print >> LARGE_FILES_SKIPPED.txt -delete 2>/dev/null || true
-          git add -A
-          git diff --cached --quiet || git commit -q -m "final save"
-          git push -q || (git pull -q --rebase && git push -q)
-          echo "Saved: $(du -sh site | cut -f1)"
+          checkpoint final
